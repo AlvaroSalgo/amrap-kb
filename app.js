@@ -306,6 +306,8 @@ let session = null;
 let formState = null;
 let trainTimerId = null;
 let wakeLock = null;
+let wakeLockPending = null;
+let wakeLockWarned = false;
 let sheetEscHandler = null;
 
 /* ---------- Acceso a datos ---------- */
@@ -437,22 +439,52 @@ function sessionIsExpired(s = session) {
 
 /* ---------- Wake Lock ---------- */
 
+// La pantalla se mantiene encendida mientras estás en la vista de entreno
+// (AMRAP o Rondas, en marcha, en pausa o guardando el resultado).
+function wakeLockWanted() {
+  return state.route.name === 'train' && !!session && document.visibilityState === 'visible';
+}
+
+function warnWakeLock(error) {
+  if (wakeLockWarned) return;
+  wakeLockWarned = true;
+  console.warn('Wake Lock no disponible:', error);
+  toast('No se puede mantener la pantalla encendida. Revisa el ahorro de batería.');
+}
+
 async function requestWakeLock() {
-  if (!('wakeLock' in navigator)) return;
-  if (document.visibilityState !== 'visible') return;
-  if (wakeLock) return;
+  if (!wakeLockWanted()) return;
+  if (wakeLock || wakeLockPending) return;
+  if (!('wakeLock' in navigator)) {
+    warnWakeLock(new Error('API no soportada'));
+    return;
+  }
+  wakeLockPending = navigator.wakeLock.request('screen');
   try {
-    wakeLock = await navigator.wakeLock.request('screen');
-    wakeLock.addEventListener('release', () => { wakeLock = null; });
-  } catch (_) {
-    wakeLock = null;
+    const lock = await wakeLockPending;
+    if (!wakeLockWanted()) {
+      lock.release().catch(() => {});
+      return;
+    }
+    wakeLock = lock;
+    wakeLockWarned = false;
+    lock.addEventListener('release', () => {
+      // Si lo suelta el sistema (no nosotros) y aún lo necesitamos, se pide de nuevo.
+      if (wakeLock !== lock) return;
+      wakeLock = null;
+      setTimeout(requestWakeLock, 1000);
+    });
+  } catch (error) {
+    warnWakeLock(error);
+  } finally {
+    wakeLockPending = null;
   }
 }
 
 function releaseWakeLock() {
-  if (!wakeLock) return;
-  try { wakeLock.release(); } catch (_) { /* nada */ }
+  const lock = wakeLock;
   wakeLock = null;
+  if (lock) lock.release().catch(() => {});
 }
 
 /* ---------- Router ---------- */
@@ -1645,12 +1677,8 @@ function renderTrainActive(routine) {
     state.viewCleanup = null;
   };
 
-  if (isAmrap && !session.paused) {
-    requestWakeLock();
-    startTrainTimer();
-  } else {
-    releaseWakeLock();
-  }
+  requestWakeLock();
+  if (isAmrap && !session.paused) startTrainTimer();
   updateTrainingDynamic();
 }
 
@@ -1686,7 +1714,7 @@ function renderTrainFinished(routine) {
   };
 
   stopTrainTimer();
-  releaseWakeLock();
+  requestWakeLock();
   openResultSheet();
 }
 
@@ -1697,7 +1725,6 @@ function pauseSession() {
   session.deadline = null;
   persistSession();
   stopTrainTimer();
-  releaseWakeLock();
   updateTrainingDynamic();
 }
 
@@ -1722,7 +1749,6 @@ function finishSession() {
   session.paused = true;
   persistSession();
   stopTrainTimer();
-  releaseWakeLock();
   vibrate([180, 90, 180, 90, 260]);
   if (state.route.name === 'train' && state.route.id === session.routineId) {
     renderTraining(session.routineId);
@@ -2285,11 +2311,11 @@ function onVisibilityChange() {
     return;
   }
   if (state.route.name !== 'train' || !session) return;
+  requestWakeLock();
   if (session.status === 'active' && session.format === 'amrap' && !session.paused) {
     if (sessionRemainingMs() <= 0) {
       finishSession();
     } else {
-      requestWakeLock();
       updateTrainingDynamic();
     }
   }
