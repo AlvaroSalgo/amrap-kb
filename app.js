@@ -13,6 +13,7 @@ const BACKUP_DAYS = 14;
 const SNOOZE_DAYS = 3;
 const MAX_SOURCE_LENGTH = 2000;
 const MAX_NOTE_LENGTH = 4000;
+const REST_MS = 2 * 60 * 1000; // Descanso entre rondas (formato Rondas)
 const MAX_MOVEMENTS = 30;
 
 const SEED_MOVEMENTS = [
@@ -1508,15 +1509,40 @@ function stopTrainTimer() {
   }
 }
 
+function restRemainingMs(s = session) {
+  if (!s || !s.restUntil) return 0;
+  return Math.max(0, Number(s.restUntil) - Date.now());
+}
+
+function endRest({ notify = true } = {}) {
+  if (!session || !session.restUntil) return;
+  session.restUntil = null;
+  persistSession();
+  stopTrainTimer();
+  updateTrainingDynamic();
+  if (notify) {
+    vibrate([220, 100, 220]);
+    toast('¡Descanso terminado! A por la siguiente ronda.');
+  }
+}
+
 function startTrainTimer() {
   stopTrainTimer();
-  if (!session || session.status !== 'active' || session.format !== 'amrap' || session.paused) return;
+  if (!session || session.status !== 'active') return;
+  const amrapRunning = session.format === 'amrap' && !session.paused;
+  const resting = session.format === 'rounds' && !!session.restUntil;
+  if (!amrapRunning && !resting) return;
   const tick = () => {
     if (!session || session.status !== 'active') {
       stopTrainTimer();
       return;
     }
-    if (sessionRemainingMs() <= 0) {
+    if (session.format === 'rounds') {
+      if (restRemainingMs() <= 0) {
+        endRest();
+        return;
+      }
+    } else if (sessionRemainingMs() <= 0) {
       finishSession();
       return;
     }
@@ -1544,6 +1570,16 @@ function updateTrainingDynamic() {
     if (sub) sub.textContent = session.paused ? 'En pausa' : '';
     const pause = $('#pause-btn');
     if (pause) pause.textContent = session.paused ? 'Reanudar' : 'Pausa';
+  }
+
+  const rest = $('#rest');
+  if (rest && session.format === 'rounds') {
+    const restLeft = restRemainingMs();
+    rest.hidden = restLeft <= 0;
+    const restTime = $('#rest-time');
+    if (restTime) restTime.textContent = fmtClock(Math.ceil(restLeft / 1000));
+    const restFill = $('#rest-progress');
+    if (restFill) restFill.style.width = `${Math.max(0, Math.min(100, (restLeft / REST_MS) * 100))}%`;
   }
 
   const count = $('#round-count');
@@ -1683,6 +1719,15 @@ function renderTrainActive(routine) {
             <button class="round-plus" id="round-plus" data-action="round-plus" aria-label="Sumar una ronda"
               ${session.format === 'rounds' && session.rounds >= session.targetRounds ? 'disabled' : ''}>+1</button>
           </div>
+
+          ${isAmrap ? '' : `
+            <div class="rest" id="rest" ${restRemainingMs() > 0 ? '' : 'hidden'}>
+              <div class="rest-label">Descanso</div>
+              <div class="rest-time" id="rest-time">${fmtClock(Math.ceil(restRemainingMs() / 1000))}</div>
+              <button class="btn btn-secondary rest-skip" data-action="rest-skip">Saltar</button>
+              <div class="progress rest-bar"><i id="rest-progress" style="width:${Math.min(100, (restRemainingMs() / REST_MS) * 100)}%"></i></div>
+            </div>
+          `}
         </div>
 
         ${isAmrap ? `
@@ -1716,7 +1761,11 @@ function renderTrainActive(routine) {
   };
 
   requestWakeLock();
-  if (isAmrap && !session.paused) startTrainTimer();
+  if (!isAmrap && session.restUntil && restRemainingMs() <= 0) {
+    session.restUntil = null; // El descanso terminó mientras la app estaba cerrada.
+    persistSession();
+  }
+  startTrainTimer();
   updateTrainingDynamic();
 }
 
@@ -1803,7 +1852,12 @@ function changeRounds(delta) {
   }
   if (next === session.rounds) return;
   session.rounds = next;
+  if (session.format === 'rounds') {
+    // Descanso solo entre rondas: no tras la última ni al deshacer.
+    session.restUntil = delta > 0 && next < session.targetRounds ? Date.now() + REST_MS : null;
+  }
   persistSession();
+  if (session.format === 'rounds') startTrainTimer();
   updateTrainingDynamic();
   if (session.format === 'rounds' && session.rounds >= session.targetRounds) {
     finishSession();
@@ -2350,6 +2404,10 @@ function onVisibilityChange() {
   }
   if (state.route.name !== 'train' || !session) return;
   requestWakeLock();
+  if (session.status === 'active' && session.format === 'rounds' && session.restUntil) {
+    if (restRemainingMs() <= 0) endRest();
+    else startTrainTimer();
+  }
   if (session.status === 'active' && session.format === 'amrap' && !session.paused) {
     if (sessionRemainingMs() <= 0) {
       finishSession();
@@ -2462,6 +2520,9 @@ document.addEventListener('click', async (event) => {
         break;
       case 'round-minus':
         changeRounds(-1);
+        break;
+      case 'rest-skip':
+        endRest({ notify: false });
         break;
       case 'toggle-ex-layout':
         toggleExLayout();

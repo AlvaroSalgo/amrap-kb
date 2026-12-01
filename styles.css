@@ -1284,6 +1284,41 @@ h1, h2, h3, p { margin: 0; }
   font-size: 16px;
 }
 
+.rest {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  column-gap: 12px;
+  row-gap: 6px;
+  padding: 6px 8px 6px 12px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--accent);
+}
+
+.rest[hidden] { display: none; }
+
+.rest-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .2em;
+  text-transform: uppercase;
+  color: var(--accent-soft);
+}
+
+.rest-time {
+  font-size: 28px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -.02em;
+  color: var(--accent-strong);
+  font-variant-numeric: tabular-nums;
+}
+
+.rest-skip { min-height: 34px; padding: 0 14px; }
+
+.rest-bar { grid-column: 1 / -1; height: 3px; }
+
 .train-actions { display: flex; gap: 8px; flex: none; }
 .train-actions .btn { flex: 1; min-height: 50px; }
 
