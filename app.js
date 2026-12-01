@@ -8,6 +8,7 @@ const APP_VERSION = '1.0.0';
 const DB_NAME = 'amrap-kb';
 const DB_VERSION = 1;
 const SESSION_KEY = 'amrap-kb.session.v1';
+const EX_LAYOUT_KEY = 'amrap-kb.exLayout';
 const BACKUP_DAYS = 14;
 const SNOOZE_DAYS = 3;
 const MAX_SOURCE_LENGTH = 2000;
@@ -23,6 +24,8 @@ const SEED_MOVEMENTS = [
 /* ---------- Iconos ---------- */
 
 const ICONS = {
+  list: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>',
+  grid: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg>',
   back: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>',
   plus: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
   gear: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>',
@@ -1603,6 +1606,30 @@ function renderTraining(id) {
   renderTrainActive(routine);
 }
 
+/* Disposición de la lista de ejercicios: 'list' (una columna) o 'grid' (dos columnas). */
+
+function getExLayout() {
+  try {
+    return localStorage.getItem(EX_LAYOUT_KEY) === 'grid' ? 'grid' : 'list';
+  } catch (_) {
+    return 'list';
+  }
+}
+
+function exLayoutButton(gridLayout) {
+  return `<button class="icon-btn" id="ex-layout-btn" data-action="toggle-ex-layout"
+    aria-label="${gridLayout ? 'Ver ejercicios en una columna' : 'Ver ejercicios en dos columnas'}">${gridLayout ? ICONS.list : ICONS.grid}</button>`;
+}
+
+function toggleExLayout() {
+  const next = getExLayout() === 'grid' ? 'list' : 'grid';
+  try { localStorage.setItem(EX_LAYOUT_KEY, next); } catch (_) { /* nada */ }
+  const list = $('#ex-list');
+  if (list) list.classList.toggle('grid', next === 'grid');
+  const button = $('#ex-layout-btn');
+  if (button) button.outerHTML = exLayoutButton(next === 'grid');
+}
+
 function renderTrainActive(routine) {
   const isAmrap = session.format === 'amrap';
   const movements = Array.isArray(session.movements) && session.movements.length
@@ -1624,37 +1651,48 @@ function renderTrainActive(routine) {
       <span class="ex-reps">${movement.reps}${movement.weightKg != null ? `<span class="ex-kg">${esc(fmtKg(movement.weightKg))}</span>` : ''}</span>
     </div>`).join('');
 
+  const gridLayout = getExLayout() === 'grid';
+
   $('#app').innerHTML = `
     <div class="train">
       <header class="appbar">
         <button class="icon-btn" data-action="train-back" aria-label="Salir del entrenamiento">${ICONS.back}</button>
         <div class="train-name">${esc(session.name)}</div>
         <div class="spacer"></div>
+        ${exLayoutButton(gridLayout)}
       </header>
       <div class="train-body">
+        <div class="train-top ${isAmrap ? '' : 'no-clock'}">
+          ${isAmrap ? `
+            <div class="train-clock">
+              <div class="format-line">AMRAP · ${Math.round(session.timeCapSec / 60)} min</div>
+              <div class="timer ${remaining <= 60000 ? 'low' : ''}" id="train-timer">${initialTime}</div>
+              <div class="timer-sub" id="timer-sub">${session.paused ? 'En pausa' : ''}</div>
+            </div>
+          ` : '<div class="format-line">RONDAS</div>'}
+
+          <div class="round-card">
+            <div class="round-main">
+              <div class="round-count">
+                <span id="round-count">${session.rounds}</span>${session.format === 'rounds' ? `<span class="rc-total">/ ${session.targetRounds}</span>` : ''}
+              </div>
+              <div class="round-label">rondas</div>
+            </div>
+            <button class="round-minus" id="round-minus" data-action="round-minus" aria-label="Restar una ronda"
+              ${session.rounds <= 0 ? 'disabled' : ''}>−</button>
+            <button class="round-plus" id="round-plus" data-action="round-plus" aria-label="Sumar una ronda"
+              ${session.format === 'rounds' && session.rounds >= session.targetRounds ? 'disabled' : ''}>+1</button>
+          </div>
+        </div>
+
         ${isAmrap ? `
-          <div class="format-line">AMRAP · ${Math.round(session.timeCapSec / 60)} min</div>
-          <div class="timer ${remaining <= 60000 ? 'low' : ''}" id="train-timer">${initialTime}</div>
-          <div class="timer-sub" id="timer-sub">${session.paused ? 'En pausa' : ''}</div>
           <div class="progress ${remaining <= 60000 ? 'low' : ''}" id="train-progress-wrap">
             <i id="train-progress" style="width:${initialProgress}%"></i>
           </div>
-        ` : '<div class="format-line">RONDAS</div>'}
+        ` : ''}
 
-        <div class="round-card">
-          <div class="round-main">
-            <div class="round-count">
-              <span id="round-count">${session.rounds}</span>${session.format === 'rounds' ? `<span class="rc-total">/ ${session.targetRounds}</span>` : ''}
-            </div>
-            <div class="round-label">rondas completadas</div>
-          </div>
-          <button class="round-minus" id="round-minus" data-action="round-minus" aria-label="Restar una ronda"
-            ${session.rounds <= 0 ? 'disabled' : ''}>−</button>
-          <button class="round-plus" id="round-plus" data-action="round-plus" aria-label="Sumar una ronda"
-            ${session.format === 'rounds' && session.rounds >= session.targetRounds ? 'disabled' : ''}>+1</button>
-        </div>
-
-        <div class="ex-list">${movementRows}</div>
+        <div class="ex-list ${gridLayout ? 'grid' : ''}" id="ex-list"
+          style="--ex-rows:${Math.ceil(movements.length / 2)}">${movementRows}</div>
 
         <div class="train-actions">
           ${isAmrap
@@ -2424,6 +2462,9 @@ document.addEventListener('click', async (event) => {
         break;
       case 'round-minus':
         changeRounds(-1);
+        break;
+      case 'toggle-ex-layout':
+        toggleExLayout();
         break;
       case 'train-pause':
         if (session?.paused) resumeSessionTimer();
