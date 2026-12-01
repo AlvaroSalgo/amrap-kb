@@ -617,6 +617,7 @@ function sessionBannerHTML() {
       <button class="btn ${finished ? 'btn-primary' : 'btn-secondary'} btn-sm" data-action="resume-session">
         ${finished ? 'Guardar' : 'Continuar'}
       </button>
+      <button class="icon-btn" data-action="banner-discard" aria-label="Descartar entrenamiento">${ICONS.trash}</button>
     </div>`;
 }
 
@@ -1906,6 +1907,26 @@ async function terminateTraining() {
   toast('Sesión descartada');
 }
 
+async function discardFromBanner() {
+  if (!session) return;
+  const finished = session.status === 'finished' || sessionIsExpired();
+  const ok = await confirmDialog({
+    title: 'Descartar entrenamiento',
+    message: finished
+      ? `«${session.name}» está terminado pero sin guardar. Si lo descartas, no quedará en el historial.`
+      : `Tienes «${session.name}» a medias. Si lo descartas, se perderá el progreso de esta sesión.`,
+    confirmLabel: 'Descartar',
+    cancelLabel: 'Cancelar',
+    danger: true
+  });
+  if (!ok) return;
+  clearSession();
+  stopTrainTimer();
+  releaseWakeLock();
+  if (state.route.name === '') renderLibrary();
+  toast('Sesión descartada');
+}
+
 function adjustResultRounds(delta) {
   const input = $('#result-rounds');
   if (!input) return;
@@ -2468,6 +2489,9 @@ document.addEventListener('click', async (event) => {
       case 'backup-now':
         await doExport();
         if (state.route.name === '') renderLibrary();
+        break;
+      case 'banner-discard':
+        await discardFromBanner();
         break;
       case 'backup-snooze':
         await setMeta('backupSnoozeUntil', Date.now() + SNOOZE_DAYS * 86400000);

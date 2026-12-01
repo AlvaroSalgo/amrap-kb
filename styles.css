@@ -376,6 +376,15 @@ h1, h2, h3, p { margin: 0; }
 
 .banner-backup .icon-btn .icon { width: 17px; height: 17px; }
 
+.banner-session .icon-btn {
+  width: 36px;
+  height: 36px;
+  margin-left: -4px;
+  color: var(--muted);
+}
+
+.banner-session .icon-btn .icon { width: 18px; height: 18px; }
+
 /* ---------- Routine cards ---------- */
 
 .cards {
