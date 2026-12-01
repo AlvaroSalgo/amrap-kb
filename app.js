@@ -14,6 +14,8 @@ const SNOOZE_DAYS = 3;
 const MAX_SOURCE_LENGTH = 2000;
 const MAX_NOTE_LENGTH = 4000;
 const REST_MS = 2 * 60 * 1000; // Descanso entre rondas (formato Rondas)
+// Si la app pasa más de esto en segundo plano, ese hueco no cuenta como tiempo de entreno.
+const ACTIVE_GAP_MS = 10 * 60 * 1000;
 const MAX_MOVEMENTS = 30;
 
 const SEED_MOVEMENTS = [
@@ -357,7 +359,13 @@ function bestMark(routine, results) {
     return (Number(result.rounds) || 0) >= resultTarget;
   });
   if (!completed.length) return null;
-  return { type: 'rounds', count: completed.length, last: completed[0].date || null };
+  const times = completed.map((result) => Number(result.durationSec)).filter((sec) => sec > 0);
+  return {
+    type: 'rounds',
+    count: completed.length,
+    last: completed[0].date || null,
+    bestTimeSec: times.length ? Math.min(...times) : null
+  };
 }
 
 async function setMeta(key, value) {
@@ -416,13 +424,59 @@ function startSession(routine) {
     status: 'active',
     paused: false,
     deadline: null,
-    remainingMs: null
+    remainingMs: null,
+    // Tiempo activo: solo cuenta con la pantalla de entreno abierta.
+    activeMs: 0,
+    segStart: null,
+    hiddenAt: null,
+    durationSec: null
   };
   if (routine.format === 'amrap') {
     session.remainingMs = routine.timeCapSec * 1000;
     session.deadline = Date.now() + session.remainingMs;
   }
   persistSession();
+}
+
+/* ---------- Tiempo activo ---------- */
+
+function closeActiveSegment(endAt) {
+  if (!session || !session.segStart) return;
+  session.activeMs = (Number(session.activeMs) || 0) + Math.max(0, endAt - session.segStart);
+  session.segStart = null;
+  session.hiddenAt = null;
+}
+
+// Si la app estuvo oculta demasiado tiempo, el segmento se cierra cuando se ocultó.
+function activeSegmentEnd(now) {
+  if (session?.hiddenAt && now - session.hiddenAt > ACTIVE_GAP_MS) return session.hiddenAt;
+  return now;
+}
+
+function syncActiveTime() {
+  if (!session || session.status !== 'active' || typeof session.activeMs !== 'number') return;
+  const now = Date.now();
+  const onTrain = state.route.name === 'train' && state.route.id === session.routineId;
+  const visible = document.visibilityState === 'visible';
+  const before = JSON.stringify([session.activeMs, session.segStart, session.hiddenAt]);
+
+  if (session.segStart && session.hiddenAt && visible) {
+    if (now - session.hiddenAt > ACTIVE_GAP_MS) closeActiveSegment(session.hiddenAt);
+    else session.hiddenAt = null;
+  }
+  if (session.segStart && !onTrain) closeActiveSegment(activeSegmentEnd(now));
+  if (session.segStart && !visible && !session.hiddenAt) session.hiddenAt = now;
+  if (!session.segStart && onTrain && visible) {
+    session.segStart = now;
+    session.hiddenAt = null;
+  }
+
+  if (JSON.stringify([session.activeMs, session.segStart, session.hiddenAt]) !== before) persistSession();
+}
+
+function sessionActiveMs(s = session) {
+  if (!s || typeof s.activeMs !== 'number') return null;
+  return s.activeMs + (s.segStart ? Math.max(0, Date.now() - s.segStart) : 0);
 }
 
 function sessionRemainingMs(s = session) {
@@ -510,6 +564,7 @@ async function router() {
   releaseWakeLock();
 
   state.route = parseRoute();
+  syncActiveTime();
   window.scrollTo(0, 0);
 
   if (!state.dataLoaded) {
@@ -659,7 +714,9 @@ function routineCardHTML(routine) {
   if (best?.type === 'amrap') {
     foot = `Mejor <span class="best">${best.rounds} ${best.rounds === 1 ? 'ronda' : 'rondas'}</span>`;
   } else if (best?.type === 'rounds') {
-    foot = `Completada <span class="best">${best.count} ${best.count === 1 ? 'vez' : 'veces'}</span> · ${esc(fmtDate(best.last))}`;
+    foot = `Completada <span class="best">${best.count} ${best.count === 1 ? 'vez' : 'veces'}</span> · ${best.bestTimeSec
+      ? `mejor <span class="best">${fmtClock(best.bestTimeSec)}</span>`
+      : esc(fmtDate(best.last))}`;
   }
 
   return `
@@ -818,6 +875,75 @@ async function clearFilters() {
 
 /* ---------- Detalle ---------- */
 
+/* Evolución del tiempo (formato Rondas): una serie, de la sesión más antigua a la más reciente. */
+function durationChartHTML(results) {
+  const points = results
+    .filter((result) => Number(result.durationSec) > 0)
+    .sort((a, b) => (a.date || 0) - (b.date || 0))
+    .slice(-20);
+  if (points.length < 2) return '';
+
+  const W = 320;
+  const H = 120;
+  const pad = { top: 12, right: 12, bottom: 20, left: 40 };
+  const secs = points.map((p) => p.durationSec);
+  let min = Math.min(...secs);
+  let max = Math.max(...secs);
+  const span = Math.max(30, max - min);
+  min = Math.max(0, min - span * 0.15);
+  max = max + span * 0.15;
+  const x = (i) => pad.left + (i * (W - pad.left - pad.right)) / (points.length - 1);
+  // Menos tiempo = más abajo.
+  const y = (sec) => H - pad.bottom - ((sec - min) * (H - pad.top - pad.bottom)) / (max - min);
+  const best = Math.min(...secs);
+  const path = points.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.durationSec).toFixed(1)}`).join(' ');
+  const ticks = [min + (max - min) * 0.1, (min + max) / 2, max - (max - min) * 0.1];
+
+  return `
+    <figure class="dur-chart">
+      <figcaption>Tiempo por sesión <span>· más abajo es mejor</span></figcaption>
+      <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Evolución del tiempo en las últimas ${points.length} sesiones">
+        ${ticks.map((t) => `
+          <line class="grid" x1="${pad.left}" x2="${W - pad.right}" y1="${y(t).toFixed(1)}" y2="${y(t).toFixed(1)}"/>
+          <text class="axis" x="${pad.left - 6}" y="${(y(t) + 3).toFixed(1)}" text-anchor="end">${fmtClock(t)}</text>`).join('')}
+        <text class="axis" x="${pad.left}" y="${H - 4}" text-anchor="start">${esc(fmtDate(points[0].date))}</text>
+        <text class="axis" x="${W - pad.right}" y="${H - 4}" text-anchor="end">${esc(fmtDate(points[points.length - 1].date))}</text>
+        <path class="line" d="${path}"/>
+        ${points.map((p, i) => `
+          <g class="pt${p.durationSec === best ? ' best' : ''}" tabindex="0" data-tip="${esc(fmtDate(p.date))} · ${fmtClock(p.durationSec)}">
+            <circle class="hit" cx="${x(i).toFixed(1)}" cy="${y(p.durationSec).toFixed(1)}" r="12"/>
+            <circle class="dot" cx="${x(i).toFixed(1)}" cy="${y(p.durationSec).toFixed(1)}" r="4"/>
+            <title>${esc(fmtDate(p.date))}: ${fmtClock(p.durationSec)}</title>
+          </g>`).join('')}
+      </svg>
+      <div class="dur-tip" id="dur-tip" hidden></div>
+    </figure>`;
+}
+
+function showDurTip(event) {
+  const chart = event.target.closest?.('.dur-chart');
+  const tip = chart?.querySelector('.dur-tip');
+  document.querySelectorAll('.dur-chart .pt.on').forEach((el) => el.classList.remove('on'));
+  if (!tip) {
+    document.querySelectorAll('.dur-tip').forEach((el) => { el.hidden = true; });
+    return;
+  }
+  const point = event.target.closest('.pt');
+  if (!point) {
+    tip.hidden = true;
+    return;
+  }
+  point.classList.add('on');
+  const dot = point.querySelector('.dot').getBoundingClientRect();
+  const box = chart.getBoundingClientRect();
+  tip.textContent = point.dataset.tip;
+  tip.hidden = false;
+  const half = tip.offsetWidth / 2;
+  const left = Math.min(Math.max(dot.left + dot.width / 2 - box.left, half + 4), box.width - half - 4);
+  tip.style.left = `${left}px`;
+  tip.style.top = `${dot.top - box.top - 6}px`;
+}
+
 function renderDetail(id) {
   const routine = routineById(id);
   if (!routine) {
@@ -851,15 +977,20 @@ function renderDetail(id) {
     bestHTML = `
       <div class="best-callout">
         ${ICONS.check}
-        <div class="best-text"><strong>Completada ${best.count} ${best.count === 1 ? 'vez' : 'veces'}</strong> · última ${esc(fmtDate(best.last))}</div>
+        <div class="best-text"><strong>Completada ${best.count} ${best.count === 1 ? 'vez' : 'veces'}</strong>${best.bestTimeSec
+          ? ` · mejor tiempo <strong>${fmtClock(best.bestTimeSec)}</strong>`
+          : ` · última ${esc(fmtDate(best.last))}`}</div>
       </div>`;
   }
 
   const historyHTML = results.length
     ? results.map((result) => {
+        const isBestTime = best?.bestTimeSec && Number(result.durationSec) === best.bestTimeSec;
         const value = routine.format === 'amrap'
           ? `${result.rounds} <span class="unit">${result.rounds === 1 ? 'ronda' : 'rondas'}</span>`
-          : `${result.rounds}/${result.targetRounds ?? routine.targetRounds} <span class="unit">rondas</span>`;
+          : result.durationSec
+            ? `${fmtClock(result.durationSec)} <span class="unit">${result.rounds}/${result.targetRounds ?? routine.targetRounds} rondas</span>${isBestTime ? ' <span class="best-tag">Mejor</span>' : ''}`
+            : `${result.rounds}/${result.targetRounds ?? routine.targetRounds} <span class="unit">rondas</span>`;
         return `
           <div class="result-row">
             <div class="result-main">
@@ -924,6 +1055,7 @@ function renderDetail(id) {
         <section class="section">
           <div class="section-title">Historial <span class="count">${results.length} ${results.length === 1 ? 'resultado' : 'resultados'}</span></div>
           ${bestHTML}
+          ${routine.format === 'rounds' ? durationChartHTML(results) : ''}
           <div class="history">${historyHTML}</div>
         </section>
       </div>
@@ -1519,7 +1651,6 @@ function endRest({ notify = true } = {}) {
   if (!session || !session.restUntil) return;
   session.restUntil = null;
   persistSession();
-  stopTrainTimer();
   updateTrainingDynamic();
   if (notify) {
     vibrate([220, 100, 220]);
@@ -1531,18 +1662,15 @@ function startTrainTimer() {
   stopTrainTimer();
   if (!session || session.status !== 'active') return;
   const amrapRunning = session.format === 'amrap' && !session.paused;
-  const resting = session.format === 'rounds' && !!session.restUntil;
-  if (!amrapRunning && !resting) return;
+  const roundsRunning = session.format === 'rounds';
+  if (!amrapRunning && !roundsRunning) return;
   const tick = () => {
     if (!session || session.status !== 'active') {
       stopTrainTimer();
       return;
     }
     if (session.format === 'rounds') {
-      if (restRemainingMs() <= 0) {
-        endRest();
-        return;
-      }
+      if (session.restUntil && restRemainingMs() <= 0) endRest();
     } else if (sessionRemainingMs() <= 0) {
       finishSession();
       return;
@@ -1571,6 +1699,12 @@ function updateTrainingDynamic() {
     if (sub) sub.textContent = session.paused ? 'En pausa' : '';
     const pause = $('#pause-btn');
     if (pause) pause.textContent = session.paused ? 'Reanudar' : 'Pausa';
+  }
+
+  const elapsed = $('#elapsed');
+  if (elapsed) {
+    const ms = sessionActiveMs();
+    if (ms != null) elapsed.textContent = fmtClock(Math.floor(ms / 1000));
   }
 
   const rest = $('#rest');
@@ -1706,7 +1840,7 @@ function renderTrainActive(routine) {
               <div class="timer ${remaining <= 60000 ? 'low' : ''}" id="train-timer">${initialTime}</div>
               <div class="timer-sub" id="timer-sub">${session.paused ? 'En pausa' : ''}</div>
             </div>
-          ` : '<div class="format-line">RONDAS</div>'}
+          ` : `<div class="format-line">RONDAS${sessionActiveMs() != null ? ` · <span id="elapsed">${fmtClock(Math.floor(sessionActiveMs() / 1000))}</span>` : ''}</div>`}
 
           <div class="round-card">
             <div class="round-main">
@@ -1761,6 +1895,7 @@ function renderTrainActive(routine) {
     state.viewCleanup = null;
   };
 
+  syncActiveTime();
   requestWakeLock();
   if (!isAmrap && session.restUntil && restRemainingMs() <= 0) {
     session.restUntil = null; // El descanso terminó mientras la app estaba cerrada.
@@ -1786,7 +1921,7 @@ function renderTrainFinished(routine) {
           <h2>${isAmrap ? '¡Tiempo!' : '¡Completada!'}</h2>
           <p>${isAmrap
             ? `${rounds} ${rounds === 1 ? 'ronda completada' : 'rondas completadas'}. Guarda tu resultado para verlo en el historial.`
-            : `${session.targetRounds} de ${session.targetRounds} rondas. Guarda la sesión para que quede registrada.`}</p>
+            : `${session.targetRounds} de ${session.targetRounds} rondas${session.durationSec ? ` en <strong>${fmtClock(session.durationSec)}</strong>` : ''}. Guarda la sesión para que quede registrada.`}</p>
           <div class="finished-actions">
             <button class="btn btn-primary btn-lg" data-action="open-result">Guardar resultado</button>
             <button class="btn btn-ghost" data-action="discard-session">Descartar sesión</button>
@@ -1828,8 +1963,15 @@ function resumeSessionTimer() {
 
 function finishSession() {
   if (!session || session.status !== 'active') return;
+  const now = Date.now();
+  if (session.format === 'rounds' && typeof session.activeMs === 'number') {
+    closeActiveSegment(activeSegmentEnd(now));
+    session.durationSec = Math.max(1, Math.round(session.activeMs / 1000));
+  } else {
+    closeActiveSegment(now);
+  }
   session.status = 'finished';
-  session.finishedAt = Date.now();
+  session.finishedAt = now;
   if (session.format === 'amrap') {
     session.remainingMs = Math.max(0, sessionRemainingMs());
     session.deadline = null;
@@ -1966,6 +2108,7 @@ async function saveResultFromSheet() {
     timeCapSec: session.timeCapSec ?? null,
     targetRounds: session.targetRounds ?? null,
     rounds,
+    durationSec: session.format === 'rounds' ? (session.durationSec ?? null) : null,
     note
   };
   const routineId = session.routineId;
@@ -2092,7 +2235,8 @@ function openResultSheet() {
             <button type="button" class="step-btn" data-action="result-plus" aria-label="Sumar una ronda">+</button>
           </div>
         </div>` : `
-        <div class="big-result">${session.targetRounds} <small>/ ${session.targetRounds} rondas</small></div>`}
+        <div class="big-result">${session.targetRounds} <small>/ ${session.targetRounds} rondas</small></div>
+        ${session.durationSec ? `<div class="big-time">Tiempo <strong>${fmtClock(session.durationSec)}</strong></div>` : ''}`}
       <div>
         <label class="field-label" for="result-note">Nota (opcional)</label>
         <textarea class="textarea" id="result-note" rows="2" placeholder="Sensaciones, peso usado…"></textarea>
@@ -2274,6 +2418,7 @@ function sanitizeResult(raw) {
     timeCapSec: numOrNull(raw.timeCapSec),
     targetRounds: numOrNull(raw.targetRounds),
     rounds: Math.min(999, rounds),
+    durationSec: Number(raw.durationSec) > 0 ? Math.round(Number(raw.durationSec)) : null,
     note: String(raw.note || '').trim().slice(0, MAX_NOTE_LENGTH)
   };
 }
@@ -2419,6 +2564,7 @@ function applyUpdate() {
 /* ---------- Visibilidad ---------- */
 
 function onVisibilityChange() {
+  syncActiveTime();
   if (document.visibilityState !== 'visible') {
     releaseWakeLock();
     return;
@@ -2684,6 +2830,9 @@ async function init() {
 
   window.addEventListener('hashchange', router);
   document.addEventListener('visibilitychange', onVisibilityChange);
+  document.addEventListener('pointerover', showDurTip);
+  document.addEventListener('click', showDurTip);
+  document.addEventListener('focusin', showDurTip);
 
   setupServiceWorker();
   await router();
